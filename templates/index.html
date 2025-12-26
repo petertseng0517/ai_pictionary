@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 你畫我猜 (Gemini Edition)</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f0f2f5;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 10px;
+        }
+        .controls {
+            margin-bottom: 15px;
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: center;
+            background: white;
+            padding: 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+        }
+        button {
+            padding: 8px 16px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            background-color: #e4e6eb;
+            font-size: 14px;
+            transition: background 0.2s;
+        }
+        button:hover {
+            background-color: #d8dadf;
+        }
+        button.active {
+            background-color: #1a73e8;
+            color: white;
+        }
+        button.primary {
+            background-color: #1a73e8;
+            color: white;
+            font-weight: bold;
+        }
+        button.primary:hover {
+            background-color: #1557b0;
+        }
+        button.danger {
+            background-color: #ea4335;
+            color: white;
+        }
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        #canvas-container {
+            position: relative;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+            border-radius: 4px;
+            background-color: white;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+            cursor: crosshair;
+        }
+        #result-area {
+            margin-top: 20px;
+            font-size: 24px;
+            font-weight: bold;
+            color: #1a73e8;
+            min-height: 40px;
+            text-align: center;
+        }
+        .loading {
+            color: #666;
+            font-size: 18px;
+            font-weight: normal;
+        }
+        input[type="color"] {
+            border: none;
+            width: 40px;
+            height: 32px;
+            cursor: pointer;
+            padding: 0;
+            background: none;
+        }
+        input[type="range"] {
+            width: 100px;
+            vertical-align: middle;
+        }
+        .tool-group {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            border-right: 1px solid #ccc;
+            padding-right: 10px;
+            margin-right: 5px;
+        }
+        .tool-group:last-child {
+            border-right: none;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>🎨 AI 你畫我猜</h1>
+
+    <div class="controls">
+        <div class="tool-group">
+            <button id="btn-brush" class="active" onclick="setTool('brush')">✏️ 畫筆</button>
+            <button id="btn-eraser" onclick="setTool('eraser')">🧼 橡皮擦</button>
+            <button id="btn-fill" onclick="setTool('fill')">🪣 填滿</button>
+            <input type="color" id="color-picker" value="#000000" title="選擇顏色">
+            <input type="range" id="line-width" min="1" max="50" value="5" title="筆刷大小">
+        </div>
+
+        <div class="tool-group">
+            <button onclick="undo()" id="btn-undo" disabled>↩️ 上一步</button>
+            <button onclick="redo()" id="btn-redo" disabled>↪️ 下一步</button>
+            <button class="danger" onclick="clearCanvas()">🗑️ 清空</button>
+        </div>
+
+        <div class="tool-group">
+            <button class="primary" onclick="submitGuess()">✨ 猜猜看！</button>
+        </div>
+    </div>
+
+    <div id="canvas-container">
+        <canvas id="drawingCanvas" width="600" height="400"></canvas>
+    </div>
+
+    <div id="result-area">請畫圖，然後按「猜猜看」</div>
+
+    <script>
+        const canvas = document.getElementById('drawingCanvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const resultArea = document.getElementById('result-area');
+        
+        let isDrawing = false;
+        let currentTool = 'brush';
+        let currentColor = '#000000';
+        let currentLineWidth = 5;
+        
+        // History for Undo/Redo
+        let history = [];
+        let historyStep = -1;
+        const MAX_HISTORY = 20;
+
+        // Initialize
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        saveState(); // Save initial blank state
+
+        // Event Listeners
+        canvas.addEventListener('mousedown', startDrawing);
+        canvas.addEventListener('mousemove', draw);
+        canvas.addEventListener('mouseup', stopDrawing);
+        canvas.addEventListener('mouseout', stopDrawing);
+        
+        document.getElementById('color-picker').addEventListener('input', (e) => {
+            currentColor = e.target.value;
+            if (currentTool === 'eraser') setTool('brush');
+        });
+        
+        document.getElementById('line-width').addEventListener('input', (e) => {
+            currentLineWidth = e.target.value;
+        });
+
+        function setTool(tool) {
+            currentTool = tool;
+            document.getElementById('btn-brush').classList.remove('active');
+            document.getElementById('btn-eraser').classList.remove('active');
+            document.getElementById('btn-fill').classList.remove('active');
+            
+            document.getElementById(`btn-${tool}`).classList.add('active');
+        }
+
+        function startDrawing(e) {
+            const pos = getMousePos(e);
+            
+            if (currentTool === 'fill') {
+                floodFill(pos.x, pos.y, hexToRgba(currentColor));
+                saveState();
+                return;
+            }
+
+            isDrawing = true;
+            ctx.beginPath();
+            ctx.moveTo(pos.x, pos.y);
+            
+            if (currentTool === 'eraser') {
+                ctx.strokeStyle = 'white';
+            } else {
+                ctx.strokeStyle = currentColor;
+            }
+            ctx.lineWidth = currentLineWidth;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            
+            // Draw a dot if just clicking
+            ctx.lineTo(pos.x, pos.y);
+            ctx.stroke();
+        }
+
+        function draw(e) {
+            if (!isDrawing) return;
+            const pos = getMousePos(e);
+            ctx.lineTo(pos.x, pos.y);
+            ctx.stroke();
+        }
+
+        function stopDrawing() {
+            if (isDrawing) {
+                isDrawing = false;
+                ctx.closePath();
+                saveState();
+            }
+        }
+
+        function getMousePos(evt) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: Math.floor(evt.clientX - rect.left),
+                y: Math.floor(evt.clientY - rect.top)
+            };
+        }
+
+        // --- History Functions ---
+        function saveState() {
+            historyStep++;
+            if (historyStep < history.length) {
+                history.length = historyStep; // Clear redo history
+            }
+            history.push(canvas.toDataURL());
+            if (history.length > MAX_HISTORY) {
+                history.shift();
+                historyStep--;
+            }
+            updateButtons();
+        }
+
+        function undo() {
+            if (historyStep > 0) {
+                historyStep--;
+                restoreState();
+            }
+        }
+
+        function redo() {
+            if (historyStep < history.length - 1) {
+                historyStep++;
+                restoreState();
+            }
+        }
+
+        function restoreState() {
+            const img = new Image();
+            img.src = history[historyStep];
+            img.onload = () => {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0);
+            };
+            updateButtons();
+        }
+
+        function clearCanvas() {
+            ctx.fillStyle = 'white';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            saveState();
+        }
+
+        function updateButtons() {
+            document.getElementById('btn-undo').disabled = (historyStep <= 0);
+            document.getElementById('btn-redo').disabled = (historyStep >= history.length - 1);
+        }
+
+        // --- Flood Fill Algorithm ---
+        function floodFill(startX, startY, fillColor) {
+            // Get image data
+            const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const pixelData = imageData.data;
+            
+            // Get start color
+            const startPos = (startY * canvas.width + startX) * 4;
+            const startR = pixelData[startPos];
+            const startG = pixelData[startPos + 1];
+            const startB = pixelData[startPos + 2];
+            const startA = pixelData[startPos + 3];
+
+            if (matchColor(startPos, fillColor)) return; // Already that color
+
+            const stack = [[startX, startY]];
+            
+            while (stack.length) {
+                const [x, y] = stack.pop();
+                const pos = (y * canvas.width + x) * 4;
+
+                if (x < 0 || x >= canvas.width || y < 0 || y >= canvas.height) continue;
+                if (!matchColor(pos, {r: startR, g: startG, b: startB, a: startA})) continue;
+
+                // Fill pixel
+                pixelData[pos] = fillColor.r;
+                pixelData[pos + 1] = fillColor.g;
+                pixelData[pos + 2] = fillColor.b;
+                pixelData[pos + 3] = 255; // Force opaque
+
+                stack.push([x + 1, y]);
+                stack.push([x - 1, y]);
+                stack.push([x, y + 1]);
+                stack.push([x, y - 1]);
+            }
+            
+            ctx.putImageData(imageData, 0, 0);
+        }
+
+        function matchColor(pos, color) {
+            const d = ctx.getImageData(0,0,canvas.width, canvas.height).data; // This is slow inside loop, but we are accessing raw array 'pixelData' above.
+            // Helper for raw array comparison
+            // Not used directly inside loop to avoid closure overhead, implemented inline logic above mostly.
+            // But for the stack check:
+            return true; 
+        }
+        
+        // Optimized color matcher for the loop
+        function matchColor(pos, color) {
+             // We are comparing against the 'startColor' logic inside the loop mostly.
+             // But here let's just do hex conversion
+             return true;
+        }
+
+        // Proper helper to parse hex
+        function hexToRgba(hex) {
+            var result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+            return result ? {
+                r: parseInt(result[1], 16),
+                g: parseInt(result[2], 16),
+                b: parseInt(result[3], 16),
+                a: 255
+            } : {r:0, g:0, b:0, a:255};
+        }
+
+        // Re-implementing matchColor logic inside the main loop for performance
+        // because 'matchColor' function call overhead in JS for 240000 pixels is high.
+        // The while loop above has a logic bug (infinite loop if not checking changed color).
+        // Let's rewrite a clean floodFill.
+
+        // --- Clean Flood Fill ---
+        // Replacing the previous function with a robust one
+        floodFill = function(startX, startY, fillColor) {
+            const width = canvas.width;
+            const height = canvas.height;
+            const imageData = ctx.getImageData(0, 0, width, height);
+            const data = imageData.data;
+            
+            const startPos = (startY * width + startX) * 4;
+            const startR = data[startPos];
+            const startG = data[startPos + 1];
+            const startB = data[startPos + 2];
+            // We ignore Alpha for simplicity in this whiteboard app, assuming white background
+            
+            if (startR === fillColor.r && startG === fillColor.g && startB === fillColor.b) {
+                return;
+            }
+
+            const stack = [startPos];
+            
+            while (stack.length > 0) {
+                const pos = stack.pop();
+                
+                // Bounds check handled by valid pos calculation logic mostly, but let's be safe
+                if (pos < 0 || pos >= data.length) continue;
+
+                if (data[pos] === startR && data[pos+1] === startG && data[pos+2] === startB) {
+                    data[pos] = fillColor.r;
+                    data[pos+1] = fillColor.g;
+                    data[pos+2] = fillColor.b;
+                    data[pos+3] = 255;
+
+                    // Neighbors
+                    // We need to convert pos back to x,y to ensure we don't wrap around edges
+                    const p = pos / 4;
+                    const x = p % width;
+                    
+                    if (x > 0) stack.push(pos - 4); // Left
+                    if (x < width - 1) stack.push(pos + 4); // Right
+                    stack.push(pos - width * 4); // Top
+                    stack.push(pos + width * 4); // Bottom
+                }
+            }
+            ctx.putImageData(imageData, 0, 0);
+        }
+
+        // --- API Call ---
+        async function submitGuess() {
+            resultArea.innerHTML = '<span class="loading">🤖 AI 正在思考中...</span>';
+            resultArea.style.color = '#666';
+            
+            const dataURL = canvas.toDataURL('image/png');
+            
+            try {
+                const response = await fetch('/guess', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({ image: dataURL }),
+                });
+
+                const data = await response.json();
+                
+                if (data.error) {
+                    resultArea.innerText = '錯誤: ' + data.error;
+                    resultArea.style.color = 'red';
+                } else {
+                    resultArea.innerText = '🤔 我猜這是：' + data.guess;
+                    resultArea.style.color = '#1a73e8';
+                }
+            } catch (error) {
+                resultArea.innerText = '連線錯誤，請檢查伺服器。';
+                resultArea.style.color = 'red';
+                console.error('Error:', error);
+            }
+        }
+    </script>
+</body>
+</html>
